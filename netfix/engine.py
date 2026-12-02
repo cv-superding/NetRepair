@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import winreg
 from dataclasses import dataclass, field
@@ -258,7 +259,7 @@ def _step(res: RepairResult, title: str, cmd: CmdResult,
           tolerate: bool = False, success_hint: str = "") -> None:
     """把一次命令执行结果记录为一个步骤。"""
     ok = cmd.ok or tolerate
-    detail = cmd.first_line() or ("执行完成" if cmd.ok else f"返回码 {cmd.code}")
+    detail = cmd.output or ("执行完成" if cmd.ok else f"返回码 {cmd.code}")
     if cmd.ok and success_hint:
         detail = success_hint
     if not cmd.ok and tolerate:
@@ -266,6 +267,17 @@ def _step(res: RepairResult, title: str, cmd: CmdResult,
     res.steps.append(StepResult(title, ok, detail))
     LOGGER.write(f"{title} -> {'成功' if ok else '失败'} | {detail}",
                  "OK" if ok else "ERROR")
+    LOGGER.write(f"命令：{cmd.cmd} | 判定返回码 {cmd.code} | 超时：{'是' if cmd.timeout else '否'}\n"
+                 f"{cmd.output or '（无输出）'}", "INFO" if ok else "ERROR")
+
+
+_RESET_DONE = re.compile(r"完成[!！]|\b(?:done|completed)\b|\bOK[!.]", re.IGNORECASE)
+_RESET_FAILURE = re.compile(
+    r"失败|错误|拒绝访问|管理员|提升|权限不足|未完成|未成功|无法|找不到|"
+    r"\b(?:error|failed|denied|elevation|administrator|unsuccessful|invalid)\b|"
+    r"could not|unable to|not recognized|not completed|not done|not found",
+    re.IGNORECASE)
+_RESET_PERMISSION = re.compile(r"拒绝访问|管理员|提升|权限不足|denied|elevation|administrator", re.IGNORECASE)
 
 
 def _netsh_reset_result(cmd: CmdResult, done_hint: str) -> CmdResult:
@@ -275,18 +287,19 @@ def _netsh_reset_result(cmd: CmdResult, done_hint: str) -> CmdResult:
     「正在重置 XXX，完成!」这行。这里以输出为准：有明确完成标记且无失败行时
     按成功处理；确有失败行时把失败行提到首行，让日志显示真正的错误原因。
     """
-    if cmd.ok or cmd.timeout:
+    if cmd.timeout or cmd.code < 0:
         return cmd
     out = cmd.output or ""
-    low = out.lower()
-    done = ("完成!" in out or "完成！" in out or " done" in low or "completed" in low)
+    done = _RESET_DONE.search(out)
     err = next((line.strip() for line in out.splitlines()
-                if ("失败" in line or "error" in line.lower()
-                    or "failed" in line.lower() or "denied" in line.lower())), "")
-    if done and not err:
-        return CmdResult(cmd.cmd, 0, done_hint)
-    if err:
-        return CmdResult(cmd.cmd, cmd.code or 1, f"{err}（返回码 {cmd.code}）")
+                if _RESET_FAILURE.search(line)), "")
+    if err or cmd.code in (5, 740):
+        permission = cmd.code in (5, 740) or _RESET_PERMISSION.search(err)
+        reason = ("权限不足；本程序不会自动提权。" if permission else "") + (err or "命令未完成")
+        return CmdResult(cmd.cmd, cmd.code or 1,
+                         f"{reason}（原始返回码 {cmd.code}）\n{out}")
+    if not cmd.ok and done:
+        return CmdResult(cmd.cmd, 0, f"{done_hint}（按完成输出判定，原始返回码 {cmd.code}）\n{out}")
     return cmd
 
 
@@ -332,11 +345,14 @@ def fix_dns_cache() -> RepairResult:
 
 def fix_winsock() -> RepairResult:
     """重置 Winsock 目录（清除第三方 LSP 劫持）。"""
-    res = RepairResult(ok=True, need_reboot=True)
-    _step(res, "重置 Winsock 目录", run_cmd(["netsh", "winsock", "reset"], timeout=90),
+    res = RepairResult(ok=True)
+    reset = run_cmd(["netsh", "winsock", "reset"], timeout=90)
+    _step(res, "重置 Winsock 目录", reset,
           success_hint="Winsock 目录已重置为默认状态")
+    catalog = run_cmd(["netsh", "winsock", "reset", "catalog"], timeout=90)
     _step(res, "重置 Winsock 目录项（catalog）",
-          run_cmd(["netsh", "winsock", "reset", "catalog"], timeout=90), tolerate=True)
+          catalog, tolerate=True)
+    res.need_reboot = reset.ok or catalog.ok
     _step(res, "重置 WinHTTP 代理", run_cmd(["netsh", "winhttp", "reset", "proxy"], timeout=60),
           tolerate=True)
     return _finish(res, "Winsock 已重置（需重启生效）", "Winsock 重置部分失败")
@@ -344,19 +360,23 @@ def fix_winsock() -> RepairResult:
 
 def fix_tcpip() -> RepairResult:
     """重置 TCP/IP 协议栈。"""
-    res = RepairResult(ok=True, need_reboot=True)
-    _step(res, "重置 IP 协议栈",
-          _netsh_reset_result(run_cmd(["netsh", "int", "ip", "reset"], timeout=120),
-                              "IP 协议栈已重置"))
-    _step(res, "重置 IPv4 配置", run_cmd(["netsh", "int", "ipv4", "reset"], timeout=120),
-          tolerate=True)
-    _step(res, "重置 IPv6 配置", run_cmd(["netsh", "int", "ipv6", "reset"], timeout=120),
-          tolerate=True)
-    _step(res, "重置 TCP 全局参数", run_cmd(["netsh", "int", "tcp", "reset"], timeout=120),
-          tolerate=True)
+    res = RepairResult(ok=True)
+    resets = (("ip", "重置 IP 协议栈", "IP 协议栈已重置"),
+              ("ipv4", "重置 IPv4 配置", "IPv4 配置已重置"),
+              ("ipv6", "重置 IPv6 配置", "IPv6 配置已重置"),
+              ("tcp", "重置 TCP 全局参数", "TCP 全局参数已重置"))
+    for protocol, title, hint in resets:
+        raw = run_cmd(["netsh", "int", protocol, "reset"], timeout=120)
+        command = _netsh_reset_result(raw, hint)
+        _step(res, title, command)
+        completed = any(_RESET_DONE.search(line) and not _RESET_FAILURE.search(line)
+                        for line in raw.output.splitlines())
+        res.need_reboot |= command.ok or bool(completed)
+        if raw.code in (5, 740) or _RESET_PERMISSION.search(raw.output):
+            return _finish(res, "", "权限不足，已停止后续重置；请由管理员确认后再试")
     _step(res, "恢复 TCP 自动调优", run_cmd(
         ["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"], timeout=60),
-        tolerate=True)
+        success_hint="TCP 自动调优已恢复")
     return _finish(res, "TCP/IP 协议栈已重置（需重启生效）", "TCP/IP 重置部分失败")
 
 

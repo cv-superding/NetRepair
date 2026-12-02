@@ -238,6 +238,7 @@ class BaseInterface(ScrollArea):
         box.setSpacing(2)
         t = TitleLabel(title, self.view)
         s = CaptionLabel(subtitle, self.view)
+        s.setWordWrap(True)
         s.setTextColor("#61666D", "#9AA3B2")
         box.addWidget(t)
         box.addWidget(s)
@@ -280,7 +281,7 @@ class RepairWorker(QThread):
                 ok_n += 1
             else:
                 fail_n += 1
-            if item.need_reboot or res.need_reboot:
+            if res.need_reboot:
                 reboot = True
             self.itemFinished.emit(item.key, res)
             self.progressed.emit(idx, total)
@@ -384,6 +385,7 @@ class RepairCard(CardWidget):
         root.setSpacing(12)
 
         self.check = CheckBox(self)
+        self.check.setAccessibleName(f"选择修复项：{item.name}")
         self.check.setChecked(item.default_checked)
         self.check.setFixedWidth(20)
         root.addWidget(self.check, 0, Qt.AlignTop)
@@ -417,6 +419,7 @@ class RepairCard(CardWidget):
             mid.addWidget(self.noteLabel)
 
         self.resultLabel = CaptionLabel("", self)
+        self.resultLabel.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.resultLabel.setWordWrap(True)
         self.resultLabel.hide()
         mid.addWidget(self.resultLabel)
@@ -429,6 +432,7 @@ class RepairCard(CardWidget):
         self.statusLabel.setTextColor("#8A8F99", "#7C838F")
         self.statusLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.fixBtn = PushButton(FIF.PLAY, "单独修复", self)
+        self.fixBtn.setAccessibleName(f"单独修复：{item.name}")
         self.fixBtn.setFixedHeight(30)
         self.fixBtn.clicked.connect(lambda: self.fixRequested.emit(self.item))
         right.addWidget(self.statusLabel, 0, Qt.AlignRight)
@@ -472,7 +476,10 @@ class RepairCard(CardWidget):
         failed = [s for s in res.steps if not s.ok]
         if failed:
             text += "｜失败步骤：" + "、".join(s.title for s in failed[:3])
+        if res.need_reboot:
+            text += "｜需重启后再检测网络"
         self.resultLabel.setText(text)
+        self.resultLabel.setToolTip("\n".join(f"{step.title}：{step.detail}" for step in res.steps))
         self.resultLabel.show()
 
     def reset(self) -> None:
@@ -480,6 +487,7 @@ class RepairCard(CardWidget):
         self.statusLabel.setText("待执行")
         self.statusLabel.setTextColor("#8A8F99", "#7C838F")
         self.resultLabel.hide()
+        self.resultLabel.setToolTip("")
 
     def refreshTheme(self) -> None:
         self.badge.refresh()
@@ -497,7 +505,7 @@ class RepairInterface(BaseInterface):
         self.worker: RepairWorker | None = None
         self.diagWorker: DiagnoseWorker | None = None
 
-        self.add_header("一键修复", "选择需要处理的项目，程序会按顺序逐项执行并记录每一步结果")
+        self.add_header("一键修复", "先诊断，再按需修复。诊断不改配置；修复会修改网络设置，可能短暂断网。")
         self._build_hero()
         self._build_toolbar()
         self._build_list()
@@ -505,20 +513,24 @@ class RepairInterface(BaseInterface):
     # ---------------------------------------------------------------- 构建
     def _build_hero(self) -> None:
         card = SimpleCardWidget(self.view)
-        lay = QHBoxLayout(card)
+        lay = QVBoxLayout(card)
         lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(16)
+        lay.setSpacing(12)
+
+        overview = QHBoxLayout()
+        overview.setSpacing(16)
 
         self.heroIcon = QLabel(card)
         self.heroIcon.setFixedSize(44, 44)
         self.heroIcon.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self.heroIcon, 0, Qt.AlignVCenter)
+        overview.addWidget(self.heroIcon, 0, Qt.AlignVCenter)
 
         mid = QVBoxLayout()
         mid.setSpacing(4)
-        self.heroTitle = SubtitleLabel("准备就绪", card)
+        self.heroTitle = SubtitleLabel("建议先做网络诊断", card)
         self.heroDesc = CaptionLabel(
-            f"共 {len(self.items)} 个修复项，默认已勾选风险较低的常用项目", card)
+            f"共 {len(self.items)} 项修复。默认勾选不代表检测到故障，请先确认是否需要。", card)
+        self.heroDesc.setWordWrap(True)
         self.heroDesc.setTextColor("#61666D", "#9AA3B2")
         self.progress = ProgressBar(card)
         self.progress.setFixedHeight(4)
@@ -528,17 +540,27 @@ class RepairInterface(BaseInterface):
         mid.addWidget(self.heroTitle)
         mid.addWidget(self.heroDesc)
         mid.addWidget(self.progress)
-        lay.addLayout(mid, 1)
+        overview.addLayout(mid, 1)
+        lay.addLayout(overview)
 
-        self.smartBtn = PushButton(FIF.SEARCH, "智能勾选", card)
-        self.smartBtn.setFixedHeight(34)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.logBtn = TransparentPushButton(FIF.HISTORY, "查看运行日志", card)
+        self.logBtn.clicked.connect(self.logRequested.emit)
+        actions.addWidget(self.logBtn)
+        actions.addStretch(1)
+
+        self.smartBtn = PushButton(FIF.SEARCH, "仅诊断并勾选", card)
+        self.smartBtn.setToolTip("只读检测与联网探测，不执行修复；仅勾选明确异常项")
+        self.smartBtn.setFixedHeight(36)
         self.smartBtn.clicked.connect(self.smart_select)
-        self.runBtn = PrimaryPushButton(FIF.PLAY, "开始修复", card)
-        self.runBtn.setFixedHeight(34)
+        self.runBtn = PrimaryPushButton(FIF.PLAY, "修复选中项", card)
+        self.runBtn.setFixedHeight(36)
         self.runBtn.setMinimumWidth(120)
         self.runBtn.clicked.connect(self.start_repair)
-        lay.addWidget(self.smartBtn, 0, Qt.AlignVCenter)
-        lay.addWidget(self.runBtn, 0, Qt.AlignVCenter)
+        actions.addWidget(self.smartBtn)
+        actions.addWidget(self.runBtn)
+        lay.addLayout(actions)
 
         self.heroCard = card
         self.vbox.addWidget(card)
@@ -561,6 +583,7 @@ class RepairInterface(BaseInterface):
         allBtn = TransparentPushButton("全选", bar)
         noneBtn = TransparentPushButton("全不选", bar)
         recBtn = TransparentPushButton("仅推荐项", bar)
+        self.selectionButtons = (allBtn, noneBtn, recBtn)
         allBtn.clicked.connect(lambda: self._set_all(True))
         noneBtn.clicked.connect(lambda: self._set_all(False))
         recBtn.clicked.connect(self._select_recommended)
@@ -592,7 +615,17 @@ class RepairInterface(BaseInterface):
 
     def _update_count(self) -> None:
         n = sum(1 for c in self.cards.values() if c.isChecked())
-        self.countLabel.setText(f"已选择 {n} / {len(self.cards)} 项")
+        risky = sum(1 for item in self.checked_items() if item.risk == engine.RISK_HIGH)
+        self.countLabel.setText(f"已选择 {n} / {len(self.cards)} 项" + (f" · 含 {risky} 项谨慎操作" if risky else ""))
+        self.runBtn.setEnabled(n > 0 and self.smartBtn.isEnabled())
+
+    def _set_interactive(self, enabled: bool) -> None:
+        for card in self.cards.values():
+            card.setInteractive(enabled)
+        for button in self.selectionButtons:
+            button.setEnabled(enabled)
+        self.smartBtn.setEnabled(enabled)
+        self.runBtn.setEnabled(enabled and bool(self.checked_items()))
 
     def checked_items(self) -> list:
         return [i for i in self.items if self.cards[i.key].isChecked()]
@@ -601,8 +634,7 @@ class RepairInterface(BaseInterface):
     def smart_select(self) -> None:
         if self._is_busy():
             return
-        self.smartBtn.setEnabled(False)
-        self.runBtn.setEnabled(False)
+        self._set_interactive(False)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.show()
@@ -621,8 +653,8 @@ class RepairInterface(BaseInterface):
 
     def _on_smart_done(self, results: list) -> None:
         self.progress.hide()
-        self.smartBtn.setEnabled(True)
-        self.runBtn.setEnabled(True)
+        self._set_interactive(True)
+        self._set_all(False)
         if not results:
             self.heroTitle.setText("诊断失败")
             self.heroDesc.setText("未能完成检测，请查看运行日志")
@@ -646,8 +678,8 @@ class RepairInterface(BaseInterface):
         if hit:
             self._info(f"已根据诊断结果勾选 {hit} 项", text, "warning")
         else:
-            self._select_recommended()
-            self._info("网络状态良好", "未发现明确故障，已恢复为默认推荐勾选", "success")
+            self._info("未自动选择修复项", "未发现可自动修复的明确故障，保持不勾选；请查看诊断结果。",
+                       "success" if level == diagnose.LEVEL_OK else "warning")
 
     # ---------------------------------------------------------------- 执行
     def _is_busy(self) -> bool:
@@ -662,7 +694,8 @@ class RepairInterface(BaseInterface):
     def _run_single(self, item) -> None:
         if self._is_busy():
             return
-        self._start([item])
+        if self._confirm_repair([item]):
+            self._start([item])
 
     def start_repair(self) -> None:
         if self._is_busy():
@@ -671,26 +704,27 @@ class RepairInterface(BaseInterface):
         if not items:
             self._info("未选择项目", "请至少勾选一个修复项", "warning")
             return
-        risky = [i.name for i in items if i.risk == engine.RISK_HIGH]
+        if self._confirm_repair(items):
+            self._start(items)
+
+    def _confirm_repair(self, items: list) -> bool:
+        risky = [item.name for item in items if item.risk == engine.RISK_HIGH]
+        content = ("修复不同于只读诊断：将修改网络配置或刷新缓存，可能短暂断网。\n\n"
+                   + "\n".join(f"· {item.name}" for item in items))
         if risky:
-            box = MessageBox(
-                "确认执行高风险项目",
-                "以下项目会清除你的自定义配置（已自动备份，可在「备份还原」页恢复）：\n\n"
-                + "\n".join(f"· {n}" for n in risky)
-                + "\n\n确定继续吗？",
-                self.window())
-            box.yesButton.setText("继续修复")
-            box.cancelButton.setText("再想想")
-            if not box.exec():
-                return
-        self._start(items)
+            content += "\n\n包含谨慎操作，可能清除自定义配置。仅部分配置支持自动备份/还原，请先自行确认备份。"
+        if any(item.need_reboot for item in items):
+            content += "\n\n包含需重启生效的项目；执行完成不代表网络已恢复。"
+        box = MessageBox("确认执行修复", content, self.window())
+        box.yesButton.setText("确认修复")
+        box.cancelButton.setText("取消")
+        box.cancelButton.setFocus()
+        return bool(box.exec())
 
     def _start(self, items: list) -> None:
         for c in self.cards.values():
             c.reset()
-            c.setInteractive(False)
-        self.runBtn.setEnabled(False)
-        self.smartBtn.setEnabled(False)
+        self._set_interactive(False)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.show()
@@ -721,23 +755,21 @@ class RepairInterface(BaseInterface):
 
     def _on_all_finished(self, reboot: bool, ok_n: int, fail_n: int) -> None:
         self.progress.hide()
-        for c in self.cards.values():
-            c.setInteractive(True)
-        self.runBtn.setEnabled(True)
-        self.smartBtn.setEnabled(True)
+        self._set_interactive(True)
+        reboot_text = "；需重启后再检测网络" if reboot else "；请再次诊断确认网络状态"
 
         if fail_n == 0:
             self.heroTitle.setText("修复完成")
             self._refresh_hero_icon("check", _pick("#0F7B0F", "#6CCB5F"))
-            tail = "，建议重启计算机使部分改动生效" if reboot else ""
+            tail = reboot_text
             self.heroDesc.setText(f"{ok_n} 项全部成功{tail}")
             self._info("修复完成", f"{ok_n} 项全部成功{tail}", "success", 5000)
         else:
             self.heroTitle.setText("部分项目未完成")
             self._refresh_hero_icon("alert", _pick("#B26A00", "#FCE100"))
-            self.heroDesc.setText(f"成功 {ok_n} 项，失败 {fail_n} 项，可在运行日志查看详情")
+            self.heroDesc.setText(f"成功 {ok_n} 项，未完成 {fail_n} 项{reboot_text}。详情见运行日志。")
             self._info("部分项目未完成",
-                       f"成功 {ok_n} 项，失败 {fail_n} 项，详情见运行日志", "warning", 6000)
+                       f"成功 {ok_n} 项，未完成 {fail_n} 项{reboot_text}", "warning", 6000)
 
         if reboot:
             QTimer.singleShot(600, self._ask_reboot)
@@ -848,6 +880,7 @@ class DiagnoseInterface(BaseInterface):
         self.heroTitle = SubtitleLabel("尚未检测", card)
         self.heroDesc = CaptionLabel(
             f"共 {len(diagnose.CHECKS)} 项检查，全程只读不修改任何配置", card)
+        self.heroDesc.setWordWrap(True)
         self.heroDesc.setTextColor("#61666D", "#9AA3B2")
         self.progress = ProgressBar(card)
         self.progress.setFixedHeight(4)
@@ -975,8 +1008,15 @@ class LogInterface(BaseInterface):
         lay.setContentsMargins(2, 0, 2, 0)
         lay.setSpacing(8)
         self.pathLabel = CaptionLabel(f"日志文件：{LOGGER.path}", bar)
+        self.pathLabel.setWordWrap(True)
+        self.pathLabel.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.pathLabel.setTextColor("#61666D", "#9AA3B2")
-        lay.addWidget(self.pathLabel)
+        self.vbox.addWidget(self.pathLabel)
+
+        followCheck = CheckBox("跟随最新日志", bar)
+        followCheck.setChecked(True)
+        followCheck.toggled.connect(lambda checked: setattr(self, "_autoscroll", checked))
+        lay.addWidget(followCheck)
         lay.addStretch(1)
 
         openBtn = TransparentPushButton(FIF.FOLDER, "打开目录", bar)
@@ -996,7 +1036,7 @@ class LogInterface(BaseInterface):
         self.logView = TextEdit(card)
         self.logView.setReadOnly(True)
         self.logView.setMinimumHeight(460)
-        self.logView.setLineWrapMode(TextEdit.LineWrapMode.NoWrap)
+        self.logView.setLineWrapMode(TextEdit.LineWrapMode.WidgetWidth)
         font = self.logView.font()
         font.setFamilies(["Cascadia Mono", "Consolas", "Microsoft YaHei UI"])
         font.setPointSize(9)
@@ -1010,8 +1050,9 @@ class LogInterface(BaseInterface):
     def append(self, line: str, level: str = "INFO") -> None:
         light, dark = _LOG_PALETTE.get(level, _LOG_PALETTE["INFO"])
         color = _pick(light, dark)
+        text = html.escape(line).replace("\n", "<br>")
         self.logView.append(
-            f'<span style="color:{color};white-space:pre;">{html.escape(line)}</span>')
+            f'<span style="color:{color};white-space:pre-wrap;">{text}</span>')
         if self._autoscroll:
             sb = self.logView.verticalScrollBar()
             sb.setValue(sb.maximum())
@@ -1710,6 +1751,7 @@ class MainWindow(FluentWindow):
         self.backupPage = BackupInterface(self)
         self.netInfoPage = NetInfoInterface(self)
         self.aboutPage = AboutInterface(self)
+        self.repairPage.logRequested.connect(lambda: self.switchTo(self.logPage))
 
         self.addSubInterface(self.repairPage, FIF.BROOM, "一键修复")
         self.addSubInterface(self.diagnosePage, FIF.WIFI, "网络诊断")
@@ -1762,7 +1804,7 @@ class MainWindow(FluentWindow):
                 hit += 1
         self.switchTo(self.repairPage)
         InfoBar.success(
-            title="已自动勾选", content=f"根据诊断结果勾选了 {hit} 个修复项，确认后点击「开始修复」",
+            title="已自动勾选", content=f"根据诊断结果勾选了 {hit} 个修复项，确认后点击「修复选中项」",
             orient=Qt.Horizontal, isClosable=True,
             position=InfoBarPosition.TOP_RIGHT, duration=5000, parent=self)
 
